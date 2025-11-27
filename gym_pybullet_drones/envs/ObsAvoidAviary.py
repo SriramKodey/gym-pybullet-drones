@@ -13,6 +13,8 @@ class ObstacleAvoidAviary(BaseRLAviary):
                  drone_model: DroneModel=DroneModel.CF2X,
                  initial_xyzs=None,
                  initial_rpys=None,
+                 target_pos=None,
+
                  obstacles=None,
                  physics: Physics=Physics.PYB,
                  pyb_freq: int = 240,
@@ -50,20 +52,16 @@ class ObstacleAvoidAviary(BaseRLAviary):
             The type of observation space (kinematic information or vision)
         act : ActionType, optional
             The type of action space (1 or 3D; RPMS, thurst and torques, or waypoint with PID control)
-        obstacles : bool, optional
-            Whether to include obstacles in the environment.
 
         """
-        self.TARGET_POS = np.array([4,5,1]) # Changed target position for obstacle avoidance
+        self.TARGET_POS = np.array([0,0,2]) # Changed target position for obstacle avoidance
         self.EPISODE_LEN_SEC = 10
-        # store custom obstacles before calling super so overridden
-        # _addObstacles will see them if the parent calls it during init
+
         self.custom_obstacles = obstacles
         super().__init__(drone_model=drone_model,
                  num_drones=1,
                  initial_xyzs=initial_xyzs,
                  initial_rpys=initial_rpys,
-                 obstacles=obstacles,
                  physics=physics,
                  pyb_freq=pyb_freq,
                  ctrl_freq=ctrl_freq,
@@ -91,35 +89,51 @@ class ObstacleAvoidAviary(BaseRLAviary):
         pos = state[0:3]
         distance_to_target = np.linalg.norm(pos - self.TARGET_POS)
 
+        reward = 50.0 # base reward
+
+        if pos[2] < 0.1 or pos[2] > 2.1:  # Penalize if drone is too low or too high
+            reward = -50.0
+
+        elif abs(pos[2]) < 0.2: # Penalize if drone is out of bounds
+            reward = -10.0
+
         # Base reward is negative distance to target
-        reward = -distance_to_target
+        reward -= 25*(distance_to_target)
 
         # Check for collisions with obstacles
         collision = False
         for obs_id in self.obstacle_ids:
-            contacts = self._pyb_client.getContactPoints(bodyA=self.drone_ids[0], bodyB=obs_id)
+            contacts = p.getContactPoints(bodyA=self.DRONE_IDS[0], bodyB=obs_id)
             if len(contacts) > 0:
                 collision = True
                 break
 
         if collision:
-            reward -= 100  # Large penalty for collision
+            reward -= 50  # Large penalty for collision
 
         return reward
 
     ################################################################################
 
     def _addObstacles(self):
-        """Add custom obstacles to the environment.
+        """
+        Add vertical pole obstacles to the environment.
 
-        If `self.custom_obstacles` is None, fall back to the parent implementation.
-        Supported formats for entries in `self.custom_obstacles`:
-        - iterable/array-like of length >= 3: treated as [x,y,z] position and
-          attempts to load `cube_small.urdf` at that position (fallback to a box primitive).
-        - dict with `'type'` key:
-            {'type':'urdf', 'path':'duck_vhacd.urdf', 'pos':[x,y,z], 'orn':[r,p,y]}
-            {'type':'box',  'halfExtents':[hx,hy,hz], 'pos':[x,y,z], 'orn':[r,p,y], 'rgba':[r,g,b,a], 'mass':0}
-        The created pybullet body ids are stored in `self.obstacle_ids`.
+        Each entry in self.custom_obstacles is treated as the center position of a pole: [x, y, z].
+        For a given position, a static vertical pole is created with:
+
+        Height = 2 * z (the pole spans from ground z=0 to z=2z and is centered at z)
+        Square cross-section of 0.1 x 0.1 meters
+        Red color (RGBA = [1, 0, 0, 1])
+        Mass = 0 (static)
+        The pole is implemented as a PyBullet box primitive and placed at pos using createMultiBody.
+        All created body IDs are appended to self.obstacle_ids.
+
+        If self.custom_obstacles is None, the method defers to the parent implementation via super()._addObstacles().
+        Unsupported entries are ignored with a warning.
+
+        Returns:
+        None
         """
         self.obstacle_ids = []
 
@@ -132,43 +146,11 @@ class ObstacleAvoidAviary(BaseRLAviary):
             # position-like entry
             if isinstance(obs, (list, tuple, np.ndarray)) and len(obs) >= 3:
                 pos = [float(obs[0]), float(obs[1]), float(obs[2])]
-                try:
-                    oid = p.loadURDF("cube_small.urdf",
-                                     pos,
-                                     p.getQuaternionFromEuler([0, 0, 0]),
-                                     physicsClientId=self.CLIENT)
-                except Exception:
-                    col = p.createCollisionShape(p.GEOM_BOX, halfExtents=[0.1, 0.1, 0.1], physicsClientId=self.CLIENT)
-                    vis = p.createVisualShape(p.GEOM_BOX, halfExtents=[0.1, 0.1, 0.1], rgbaColor=[1, 0, 0, 1], physicsClientId=self.CLIENT)
-                    oid = p.createMultiBody(baseMass=0, baseCollisionShapeIndex=col, baseVisualShapeIndex=vis, basePosition=pos, physicsClientId=self.CLIENT)
+                h = 2*pos[2]
+                col = p.createCollisionShape(p.GEOM_BOX, halfExtents=[0.05, 0.05, h], physicsClientId=self.CLIENT)
+                vis = p.createVisualShape(p.GEOM_BOX, halfExtents=[0.05, 0.05, h], rgbaColor=[1, 0, 0, 1], physicsClientId=self.CLIENT)
+                oid = p.createMultiBody(baseMass=0, baseCollisionShapeIndex=col, baseVisualShapeIndex=vis, basePosition=pos, physicsClientId=self.CLIENT)
                 self.obstacle_ids.append(oid)
-
-            # dict-driven specifications
-            elif isinstance(obs, dict):
-                t = obs.get('type', '').lower()
-                if t == 'urdf':
-                    path = obs.get('path', 'cube_small.urdf')
-                    pos = obs.get('pos', [0, 0, 0])
-                    orn = obs.get('orn', [0, 0, 0])
-                    quat = p.getQuaternionFromEuler(orn)
-                    oid = p.loadURDF(path, pos, quat, physicsClientId=self.CLIENT)
-                    self.obstacle_ids.append(oid)
-
-                elif t == 'box':
-                    he = obs.get('halfExtents', [0.1, 0.1, 0.1])
-                    rgba = obs.get('rgba', [1, 0, 0, 1])
-                    mass = obs.get('mass', 0)
-                    pos = obs.get('pos', [0, 0, 0])
-                    orn = obs.get('orn', [0, 0, 0])
-                    col = p.createCollisionShape(p.GEOM_BOX, halfExtents=he, physicsClientId=self.CLIENT)
-                    vis = p.createVisualShape(p.GEOM_BOX, halfExtents=he, rgbaColor=rgba, physicsClientId=self.CLIENT)
-                    quat = p.getQuaternionFromEuler(orn)
-                    oid = p.createMultiBody(baseMass=mass, baseCollisionShapeIndex=col, baseVisualShapeIndex=vis, basePosition=pos, baseOrientation=quat, physicsClientId=self.CLIENT)
-                    self.obstacle_ids.append(oid)
-
-                else:
-                    print(f"[WARNING] Unknown obstacle spec: {obs}")
-                    continue
 
             else:
                 print(f"[WARNING] Unsupported obstacle entry: {obs}")
@@ -189,13 +171,19 @@ class ObstacleAvoidAviary(BaseRLAviary):
         state = self._getDroneStateVector(0)
         pos = state[0:3]
 
+        if pos[2] <= 0.1:  # Terminate if drone is too low after take-off
+            return True
+            
+        if pos[2] > 2.1:  # Terminate if drone is too high
+            return True
+
         # Terminate if drone is within 0.2m of target position
         if np.linalg.norm(pos - self.TARGET_POS) < 0.2:
             return True
 
         # Terminate if collision with any obstacle
         for obs_id in self.obstacle_ids:
-            contacts = self._pyb_client.getContactPoints(bodyA=self.drone_ids[0], bodyB=obs_id)
+            contacts = p.getContactPoints(bodyA=self.DRONE_IDS[0], bodyB=obs_id)
             if len(contacts) > 0:
                 return True
 
@@ -213,33 +201,46 @@ class ObstacleAvoidAviary(BaseRLAviary):
 
         """
         state = self._getDroneStateVector(0)
-        if (abs(state[0]) > 1.5 or abs(state[1]) > 1.5 or state[2] > 2.0 # Truncate when the drone is too far away
+        pos = state[0:3]
+        if (abs(state[0] - self.TARGET_POS[0]) > 1.5 or abs(state[1] - self.TARGET_POS[1]) > 1.5 or state[2] > 2.0 # Truncate when the drone is too far away
              or abs(state[7]) > .4 or abs(state[8]) > .4 # Truncate when the drone is too tilted
         ):
             return True
+
         if self.step_counter/self.PYB_FREQ > self.EPISODE_LEN_SEC:
             return True
         else:
             return False
         
+
+    ###############################3
+
+    def _computeObs(self):
+        return self._getDroneStateVector(0)
+        
     ################################################################################
 
-    def set_custom_obstacles(self, obstacles, clear_existing: bool = True):
-        """Set or replace the custom obstacles at runtime.
+    def _computeInfo(self):
+        return {}
+        
+    ################################################################################
+
+    def set_custom_obstacles(self, obstacles):
+        """
+        Set  custom obstacles at runtime.
 
         Parameters
         - obstacles: list-like or None. See `_addObstacles` for supported formats.
-        - clear_existing: if True, remove any previously created obstacle bodies.
         """
-        # remove existing obstacle bodies if requested
-        if clear_existing and hasattr(self, 'obstacle_ids'):
-            for oid in list(self.obstacle_ids):
-                try:
-                    p.removeBody(oid, physicsClientId=self.CLIENT)
-                except Exception:
-                    pass
-            self.obstacle_ids = []
-
         self.custom_obstacles = obstacles
         # add new obstacles immediately
         self._addObstacles()
+
+    def set_target_point(self, target_point):
+        """
+        Sets the desired target point
+        """
+        self.TARGET_POS = [target_point[0], target_point[1], target_point[2]]
+
+    def set_eps_length(self, eps_length):
+        self.EPISODE_LEN_SEC = float(eps_length)
